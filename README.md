@@ -108,6 +108,14 @@ Icons are located in the assets folder and should be uploaded to your bot throug
 
 ## Contributing
 
+### Tests
+
+```
+npm test
+```
+
+Tests live in `test/` and run under Vitest. The Archipelago websocket client, the webhost API and the Discord event handler are mocked (see `test/setup.ts` and `test/helpers/fakes.ts`), so no network, Discord token or database is needed.
+
 ### Adding Icons
 
 To add icons for a new game, you can use this [file generator](https://espaspw.github.io/ap-icon-matcher-generator/ ) to create the script file for the game.

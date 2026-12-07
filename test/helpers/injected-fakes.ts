@@ -1,8 +1,8 @@
 // Minimal in-memory stand-ins for the AP client, webhost client, repos and the
 // Discord event handler, so session/registry logic can be tested offline.
-import type { ArchipelagoSession, SessionDeps } from '../src/lib/archipelago-session.js'
-import type { ArchipelagoRoomData } from '../src/types/archipelago-types.js'
-import { ArchipelagoMessageType } from '../src/types/archipelago-types.js'
+import type { ArchipelagoSession, SessionDeps } from '../../src/lib/archipelago-session.js'
+import type { ArchipelagoRoomData } from '../../src/types/archipelago-types.js'
+import { ArchipelagoMessageType } from '../../src/types/archipelago-types.js'
 
 type Handler = (...args: any[]) => any
 

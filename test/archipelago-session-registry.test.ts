@@ -1,10 +1,10 @@
-import { test } from 'node:test'
+import { test } from 'vitest'
 import assert from 'node:assert/strict'
 import * as DC from 'discord.js'
 
 import { ArchipelagoSessionRegistry } from '../src/lib/archipelago-session-registry.js'
 import type { ArchipelagoRoomData } from '../src/types/archipelago-types.js'
-import { FakeSessionRepo, ROOM, makeOptionsProvider } from './fakes.js'
+import { FakeSessionRepo, ROOM, makeOptionsProvider } from './helpers/injected-fakes.js'
 
 class FakeSession {
   disposed = 0

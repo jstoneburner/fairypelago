@@ -1,11 +1,11 @@
-import { test } from 'node:test'
+import { test } from 'vitest'
 import assert from 'node:assert/strict'
 
 import { ArchipelagoSession } from '../src/lib/archipelago-session.js'
 import {
   FakeApClient, FakeSessionRepo, FakeWebhost, ROOM,
   liveItem, makeOptionsProvider, makeRecordingHandler, trackerItem,
-} from './fakes.js'
+} from './helpers/injected-fakes.js'
 
 const SESSION_ID = 7
 
