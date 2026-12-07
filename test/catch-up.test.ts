@@ -40,9 +40,9 @@ describe('reconnect catch-up (PR #1)', () => {
     expect(eventHandler.caughtUp).toHaveBeenCalledWith(session, {
       mode: 'replay',
       items: [
-        { receiver: 'Alice', item: { name: 'Item 3', location: 'Location 1003', sender: 'Bob', tiers: ['progression'] } },
-        { receiver: 'Alice', item: { name: 'Item 4', location: 'Location 1004', sender: 'Bob', tiers: ['progression'] } },
-        { receiver: 'Bob', item: { name: 'Item 50', location: 'Location 1050', sender: 'Cara', tiers: ['useful'] } },
+        { receiver: 'Alice', item: { name: 'Item 3', location: 'Location 1003', sender: 'Bob', tiers: ['progression'], senderSlot: 2, locationId: 1003 } },
+        { receiver: 'Alice', item: { name: 'Item 4', location: 'Location 1004', sender: 'Bob', tiers: ['progression'], senderSlot: 2, locationId: 1004 } },
+        { receiver: 'Bob', item: { name: 'Item 50', location: 'Location 1050', sender: 'Cara', tiers: ['useful'], senderSlot: 3, locationId: 1050 } },
       ],
     })
     expect(sessionRepo.state.checkpoint).toEqual({ 1: 5, 2: 1, 3: 0 })

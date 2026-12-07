@@ -33,6 +33,10 @@ export interface SessionItemReceived {
   location: string,
   sender: string,
   tiers: ItemTier[],
+  // Raw ids, used to recognise an item already posted live (a location holds
+  // exactly one item, so senderSlot + locationId identifies a send uniquely).
+  senderSlot?: number,
+  locationId?: number,
 }
 
 // A single missed item send to replay on reconnect catch-up.

@@ -41,7 +41,7 @@ const newRun: Command = {
     const existingChannelId = sessionRegistry.getChannelIdByRoomUrl(archRoomData.url)
     if (existingChannelId && !force) {
       const existingChannel = await message.guild.channels.fetch(existingChannelId).catch(() => null)
-      await message.reply(`A session already exists for that room: ${existingChannel?.url ?? existingChannelId}\nUse \`--force\` to create new channels anyway.`)
+      await message.reply(`A session already exists for that room: ${existingChannel?.url ?? existingChannelId}\nUse \`--force\` to move it to new channels (the old ones stop updating).`)
       return
     }
 
@@ -79,6 +79,9 @@ const newRun: Command = {
       category.id,
       sessionRegistry,
       sessionRepo,
+      // --force moves the room to the new channels: the old session is stopped
+      // and marked expired so the room doesn't post to both places.
+      { replaceExisting: force },
     )
     await loadingReaction.remove().catch(() => undefined)
 
