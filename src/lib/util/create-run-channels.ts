@@ -36,6 +36,7 @@ export async function createRunChannels (
   parentCategoryId: string | null,
   sessionRegistry: ArchipelagoSessionRegistry,
   sessionRepo: ISessionRepository,
+  { replaceExisting = false }: { replaceExisting?: boolean } = {},
 ): Promise<CreateRunChannelsResult | null> {
 
   // Build a date-stamped name (MM-DD-YYYY); append a counter if taken
@@ -90,7 +91,7 @@ export async function createRunChannels (
     url: archRoomData.url,
   })
 
-  const newSession = await sessionRegistry.createSession(broadcastChannel, archRoomData)
+  const newSession = await sessionRegistry.createSession(broadcastChannel, archRoomData, { replaceExisting })
   if (!newSession) {
     await broadcastChannel.delete().catch(() => undefined)
     await chatChannel.delete().catch(() => undefined)

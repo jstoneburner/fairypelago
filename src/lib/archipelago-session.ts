@@ -20,6 +20,16 @@ export interface SessionDeps {
   eventHandler: IEventHandler;
   optionsProvider: IOptionsProvider;
   sessionRepo: ISessionRepository;
+  // Test seams. Production code leaves these unset.
+  createClient?: () => ArchipelagoClient;
+  webhostClient?: ArchipelagoWebhostClient;
+}
+
+// Upper bound on remembered live-posted item keys (see #postedItemKeys).
+const POSTED_ITEM_KEY_LIMIT = 5000
+
+export function itemKey (senderSlot: number, locationId: number) {
+  return `${senderSlot}:${locationId}`
 }
 
 function extractToStaticState (initialData: WebhostInitialSessionData): SessionStaticState {
@@ -70,6 +80,8 @@ function extractToSessionStatus (client: ArchipelagoClient, staticState: Session
         location: client.package.lookupLocationName(senderGame, nItem.location),
         sender: senderName,
         tiers: parseNetworkItemFlags(nItem.flags),
+        senderSlot: nItem.player,
+        locationId: nItem.location,
       }
     })
 
@@ -132,6 +144,21 @@ export class ArchipelagoSession {
   // append-ordered itemsReceived list.
   #broadcastCounts: Record<number, number> = {}
 
+  // Whether #broadcastCounts holds a real baseline (persisted or established on
+  // a first connect). While false, catch-up establishes one instead of diffing.
+  #hasCheckpoint = false
+
+  // #broadcastCounts as it stood when the current login began. Catch-up diffs
+  // the tracker from here; live items that arrive while catch-up is still
+  // fetching the tracker are counted on top of it in #broadcastCounts.
+  #catchUpBaseline: Record<number, number> = {}
+
+  // Keys (sender slot + location id) of items seen on the live path during this
+  // process's lifetime. Catch-up skips these, because a live itemSent can land
+  // between login and catch-up, and the webhost tracker (cached up to 60s) may
+  // or may not already include it — without this the same send posts twice.
+  #postedItemKeys = new Set<string>()
+
   // Guards against reconnect loops caused by archipelago.js's socket.connect() always
   // calling disconnect() first, which emits 'disconnected' and triggers #scheduleReconnect.
   // Set to true for the entire duration of any login attempt so that 'disconnected' events
@@ -175,8 +202,8 @@ export class ArchipelagoSession {
     // to arrive before any GetDataPackage requests; fetching first causes the
     // server to send InvalidPacket when Connect finally arrives. We fetch
     // manually after successful login instead.
-    const client = new ArchipelagoClient({ autoFetchDataPackage: false })
-    const webhostClient = new ArchipelagoWebhostClient(roomData.domain)
+    const client = deps.createClient?.() ?? new ArchipelagoClient({ autoFetchDataPackage: false })
+    const webhostClient = deps.webhostClient ?? new ArchipelagoWebhostClient(roomData.domain)
     const initialSessionData = await webhostClient.fetchInitialSessionData(roomData.roomId)
     if (!initialSessionData) return null
     const staticState = extractToStaticState(initialSessionData)
@@ -189,6 +216,15 @@ export class ArchipelagoSession {
     if (announcedGoals) {
       for (const slotId of announcedGoals) session.#goalCache.add(slotId)
       session.#hasPersistedGoalBaseline = true
+    }
+    // Seed the catch-up counts from the DB up front. Live itemSent events can
+    // arrive before catch-up runs; if counts started empty, the first live item
+    // would persist a near-empty checkpoint over the real one and the next
+    // catch-up would replay the room's whole history.
+    const checkpoint = await deps.sessionRepo.getProgressCheckpoint(sessionId)
+    if (checkpoint) {
+      session.#broadcastCounts = { ...checkpoint }
+      session.#hasCheckpoint = true
     }
     return session
   }
@@ -312,6 +348,8 @@ export class ArchipelagoSession {
           items: loginOptions.items,
           hasPassword: !!password,
         })
+        // Snapshot before the socket can deliver live items (see #catchUpBaseline).
+        this.#catchUpBaseline = { ...this.#broadcastCounts }
         await this.#client.login(url, slotName, gameName, loginOptions)
         logger.info('Started websocket connection to AP server', {
           sessionId: this.#sessionId,
@@ -436,10 +474,26 @@ export class ArchipelagoSession {
   }
 
   async dispose () {
+    if (this.#isDisposed) return
     this.#isDisposed = true
+    // Abort any pending reconnect chain.
+    this.#reconnectGeneration++
     if (this.isSocketConnected) {
       await this.#eventHandler.botShutdown(this)
     }
+    // Close the socket. Before this, a disposed session (removed via .sessions
+    // delete or replaced by a new run for the same room) stayed connected and
+    // kept forwarding every event, so recreating the room produced a second
+    // live socket and every message posted twice.
+    try {
+      this.#client.socket.disconnect()
+    } catch (err) {
+      logger.warn('Failed to disconnect socket on dispose', { sessionId: this.#sessionId, error: err })
+    }
+  }
+
+  get isDisposed () {
+    return this.#isDisposed
   }
 
   changeDiscordChannel (channel: import('discord.js').TextChannel | import('discord.js').ThreadChannel) {
@@ -617,7 +671,7 @@ export class ArchipelagoSession {
     }
   }
 
-  // Diff the webhost tracker against the persisted checkpoint to find item sends
+  // Diff the webhost tracker against the catch-up baseline to find item sends
   // that happened while the bot was offline, then replay (small gap) or
   // summarize (large gap) them and advance the checkpoint.
   async #catchUpMissedItems () {
@@ -628,18 +682,18 @@ export class ArchipelagoSession {
       const status = await this.getCurrentStatus()
       if (!status) return
 
-      // Current per-receiver received counts = server truth.
+      // Current per-receiver received counts = server truth (possibly stale:
+      // the webhost tracker is cached for up to 60s).
       const currentCounts: Record<number, number> = {}
       for (const player of this.#staticState.players) {
         currentCounts[player.slotId] = (status.itemsReceived[player.slotId] ?? []).length
       }
 
-      const saved = await this.#sessionRepo.getProgressCheckpoint(this.#sessionId)
-
       // First connect for this session: establish the baseline, don't replay the
       // entire pre-existing history into the channel.
-      if (!saved) {
-        this.#broadcastCounts = { ...currentCounts }
+      if (!this.#hasCheckpoint) {
+        this.#advanceCounts(currentCounts)
+        this.#hasCheckpoint = true
         await this.#persistCheckpoint()
         return
       }
@@ -651,19 +705,26 @@ export class ArchipelagoSession {
       const missed: CaughtUpItem[] = []
       for (const player of this.#staticState.players) {
         const items = status.itemsReceived[player.slotId] ?? []
-        const from = saved[player.slotId] ?? 0
+        const from = this.#catchUpBaseline[player.slotId] ?? 0
         if (items.length <= from) continue
         // Skip everything for a receiver who has goaled (mirrors the live filter).
         if (this.#goalCache.has(player.slotId)) continue
         for (const item of items.slice(from)) {
+          // Already handled on the live path (arrived after login, before this
+          // tracker fetch) — don't post it a second time.
+          if (item.senderSlot !== undefined && item.locationId !== undefined &&
+              this.#postedItemKeys.has(itemKey(item.senderSlot, item.locationId))) continue
           if (!this.#isCaughtUpItemDisplayable(item, whitelist, slotIdByName)) continue
           missed.push({ item, receiver: player.slotName })
         }
       }
 
-      // Advance the checkpoint to current truth regardless of how many we display,
-      // so filtered/skipped items don't resurface on the next reconnect.
-      this.#broadcastCounts = { ...currentCounts }
+      // Advance the checkpoint regardless of how many we display, so
+      // filtered/skipped items don't resurface on the next reconnect. Never move
+      // it backwards: a stale tracker can report fewer items than live events
+      // have already accounted for, and regressing would re-post those live
+      // items on the next reconnect.
+      this.#advanceCounts(currentCounts)
       await this.#persistCheckpoint()
 
       if (missed.length === 0) return
@@ -679,6 +740,25 @@ export class ArchipelagoSession {
       }
     } catch (err) {
       logger.warn('Catch-up reconciliation failed', { sessionId: this.#sessionId, error: err })
+    }
+  }
+
+  // Raise each receiver's count to at least the tracker's count, never lower it.
+  #advanceCounts (trackerCounts: Record<number, number>) {
+    for (const [slot, count] of Object.entries(trackerCounts)) {
+      const slotId = Number(slot)
+      this.#broadcastCounts[slotId] = Math.max(this.#broadcastCounts[slotId] ?? 0, count)
+    }
+  }
+
+  #rememberPostedItem (senderSlot: number, locationId: number) {
+    const key = itemKey(senderSlot, locationId)
+    this.#postedItemKeys.delete(key)
+    this.#postedItemKeys.add(key)
+    if (this.#postedItemKeys.size > POSTED_ITEM_KEY_LIMIT) {
+      // Sets iterate in insertion order: drop the oldest.
+      const oldest = this.#postedItemKeys.values().next().value
+      if (oldest !== undefined) this.#postedItemKeys.delete(oldest)
     }
   }
 
@@ -722,6 +802,12 @@ export class ArchipelagoSession {
       // archipelago.js calls socket.disconnect() at the start of every connect(),
       // which would otherwise trigger a spurious reconnect loop.
       if (this.#isLoggingIn) return
+      // A disposed session closed its own socket; nothing to announce or retry.
+      if (this.#isDisposed) return
+      // Capture the generation now, before the awaits below, so a start() that
+      // begins while this handler is still running cancels the reconnect chain
+      // instead of racing it.
+      const generation = this.#reconnectGeneration
       if (this.#prevVesselChange.isInTransition) {
         this.#prevVesselChange.isInTransition = false
       } else {
@@ -729,9 +815,6 @@ export class ArchipelagoSession {
         const willReconnect = !this.#isFinished && !this.#isDisposed && !!this.#lastVesselName
         await this.#eventHandler.socketDisconnected(this, this.#isFinished, willReconnect)
         if (willReconnect) {
-          // Capture current generation so this reconnect chain can be cancelled
-          // if start() is called again before it completes.
-          const generation = this.#reconnectGeneration
           void this.#scheduleReconnect(1, generation)
         }
       }
@@ -744,6 +827,7 @@ export class ArchipelagoSession {
     })
 
     this.#client.messages.on('connected', catchAndLogError(async (text, player, tags) => {
+      if (this.#isDisposed) return
       if (!await this.#isWhitelisted(ArchipelagoMessageType.Connected)) return
       logger.info('Player has connected to a session', { sessionId: this.#sessionId, slotName: player.name })
       await this.#emitEventIfEveryoneGoaled()
@@ -751,6 +835,7 @@ export class ArchipelagoSession {
     }))
 
     this.#client.messages.on('disconnected', catchAndLogError(async (text, player) => {
+      if (this.#isDisposed) return
       if (!await this.#isWhitelisted(ArchipelagoMessageType.Disconnected)) return
       if (this.#prevVesselChange.prevVesselName === player.name) {
         this.#prevVesselChange.prevVesselName = null
@@ -762,11 +847,15 @@ export class ArchipelagoSession {
     }))
 
     this.#client.messages.on('itemSent', catchAndLogError(async (text, item) => {
+      if (this.#isDisposed) return
       // Account for every received item before any display filtering, so the
       // persisted catch-up baseline stays aligned with the server's record even
       // for items we don't post (filtered/goaled). Persisted fire-and-forget.
       this.#broadcastCounts[item.receiver.slot] = (this.#broadcastCounts[item.receiver.slot] ?? 0) + 1
-      void this.#persistCheckpoint()
+      this.#rememberPostedItem(item.sender.slot, item.locationId)
+      // Only persist once a real baseline exists; otherwise this would write a
+      // near-empty checkpoint that catch-up would then treat as the baseline.
+      if (this.#hasCheckpoint) this.#persistCheckpoint().catch(() => undefined)
       if (this.#goalCache.has(item.sender.slot) && !item.progression) return
       if (this.#goalCache.has(item.receiver.slot)) return
       if (item.progression && !await this.#isWhitelisted(ArchipelagoMessageType.ItemSentProgression)) return
@@ -777,6 +866,7 @@ export class ArchipelagoSession {
     }))
 
     this.#client.messages.on('itemHinted', catchAndLogError(async (text, item) => {
+      if (this.#isDisposed) return
       if (!this.#isWhitelisted(ArchipelagoMessageType.ItemHinted)) return
       const options = await this.#optionsProvider.getOptionsBySessionId(this.#sessionId)
       if (options.hideFoundHints && text.includes('(found)')) return
@@ -784,31 +874,37 @@ export class ArchipelagoSession {
     }))
 
     this.#client.messages.on('itemCheated', catchAndLogError(async (text, item) => {
+      if (this.#isDisposed) return
       if (!await this.#isWhitelisted(ArchipelagoMessageType.ItemCheated)) return
       await this.#eventHandler.itemCheated(this, text, item)
     }))
 
     this.#client.messages.on('chat', catchAndLogError(async (message, player) => {
+      if (this.#isDisposed) return
       if (!await this.#isWhitelisted(ArchipelagoMessageType.UserChat)) return
       await this.#eventHandler.chat(this, message, player)
     }))
 
     this.#client.messages.on('serverChat', catchAndLogError(async (message) => {
+      if (this.#isDisposed) return
       if (!await this.#isWhitelisted(ArchipelagoMessageType.ServerChat)) return
       await this.#eventHandler.serverChat(this, message)
     }))
 
     this.#client.messages.on('userCommand', catchAndLogError(async (text) => {
+      if (this.#isDisposed) return
       if (!await this.#isWhitelisted(ArchipelagoMessageType.UserCommand)) return
       await this.#eventHandler.userCommand(this, text)
     }))
 
     this.#client.messages.on('adminCommand', catchAndLogError(async (text) => {
+      if (this.#isDisposed) return
       if (!await this.#isWhitelisted(ArchipelagoMessageType.ServerCommand)) return
       await this.#eventHandler.adminCommand(this, text)
     }))
 
     this.#client.messages.on('goaled', catchAndLogError(async (text, player) => {
+      if (this.#isDisposed) return
       this.#goalCache.add(player.slot)
       // Persist so this live goal is part of the baseline — otherwise a restart
       // would re-detect it as "missed" and re-announce it. Mark the baseline as
